@@ -17,6 +17,10 @@ import { execFile } from 'node:child_process'
 const PLUGIN = 'hermes-nook'
 const ROUTE = '/hermes-nook/api'
 const MAX_BODY_BYTES = 40 * 1024 * 1024
+// Hermes caps session titles at 100 characters and keeps titles unique across
+// all sessions. Creating a chat must never fail just because its title is taken.
+const MAX_SESSION_TITLE_LENGTH = 100
+const MAX_TITLE_SUFFIX = 50
 const DEFAULT_STATE = () => ({ version: 2, secrets: {}, liveConfig: {} })
 
 const DEFAULT_CONFIG = {
@@ -83,6 +87,154 @@ function normalizeConfig(raw) {
   cfg.activityDisplay = normalizeActivityDisplay(cfg.activityDisplay)
   cfg.quickPrompts = normalizeQuickPrompts(cfg.quickPrompts)
   return cfg
+}
+
+// ---------------------------------------------------------------------------
+// First-round session title extraction
+
+const MAX_AUTO_TITLE_CHARS = 44
+
+function stripMarkdownDecorations(text) {
+  let value = String(text ?? '')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/[*_~]+/g, '')
+    .replace(/[\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, '')
+  for (let pass = 0; pass < 3; pass += 1) {
+    const next = value
+      .replace(/^\s{0,3}(?:#{1,6}|>+|[-+*]|\d{1,3}[.)])\s+/, '')
+      .replace(/^\s*\[[ xX]\]\s+/, '')
+    if (next === value) break
+    value = next
+  }
+  return value.replace(/\s+/g, ' ').trim()
+}
+
+function isGenericTitle(text) {
+  const core = String(text ?? '')
+    .replace(/[\s:：。.!！?？，,、;；\-—_]+/g, '')
+    .toLowerCase()
+  if (core === '') return true
+  return /^(?:总结|摘要|概述|概览|结论|回答|结果|分析|说明|如下|具体如下|结果如下|总结如下|检查结果|检查结果如下|summary|overview|results?|answers?|conclusions?|analysis|details?)$/.test(core)
+}
+
+function isGenericLeadIn(text) {
+  const core = String(text ?? '').replace(/\s+/g, ' ').trim().replace(/[:：]\s*$/, '')
+  if (core === '' || isGenericTitle(core)) return true
+  if (/(?:如下|如下所示|见下)$/.test(core)) return true
+  return /^(?:以下是|下面是|下面是我|以下是我|接下来是|这是|我来|让我|根据|针对).*(?:总结|摘要|概览|概述|结果|分析|说明|梳理|检查)$/.test(core)
+}
+
+function stripAcknowledgement(text) {
+  let value = String(text ?? '').trim()
+  for (let pass = 0; pass < 3; pass += 1) {
+    const before = value
+    value = value
+      .replace(/^(?:好的|好呀|好滴|好|当然可以|当然|没问题|可以的|可以|收到|明白了?|了解了?|行|嗯嗯?)[，,。.!！~～:：\s]+/, '')
+      .replace(/^(?:sure|okay|ok|of course|absolutely|certainly|alright|all right|got it|understood)[,!.\s:;—–-]+/i, '')
+      .replace(/^(?:根据|按照)(?:你|您)的(?:要求|问题|提示|描述|需求)[，,。:：\s]*/, '')
+    if (value === before) break
+  }
+  return value.trim()
+}
+
+function isMetaLeadIn(text) {
+  return /^(?:我来|我帮你|我为你|让我|下面我来|接下来我).{0,8}(?:总结|检查|分析|整理|看看|看一下|处理|回答|说明|查看|梳理)/.test(text)
+    || /^(?:I'll|I will|Let me|I'm going to|I am going to)\b.{0,80}\b(?:summar|check|review|analy|look|inspect|explain|fix|update|help)/i.test(text)
+}
+
+function firstSentence(text) {
+  const chars = Array.from(String(text ?? ''))
+  let result = ''
+  for (let index = 0; index < chars.length; index += 1) {
+    const char = chars[index]
+    if (/[。！？!?;；]/.test(char)) break
+    if (char === '.') {
+      const next = chars[index + 1]
+      const prev = chars[index - 1] ?? ''
+      const decimal = /\d/.test(prev) && /\d/.test(next ?? '')
+      if (!decimal && (next === undefined || /\s/.test(next))) break
+    }
+    result += char
+  }
+  return result
+}
+
+function shortenAutoTitle(value) {
+  let text = stripMarkdownDecorations(value)
+    .replace(/^["'“”‘’「」《》]+|["'“”‘’「」《》]+$/g, '')
+    .replace(/[。.!！?？,，;；:：、\s]+$/g, '')
+    .trim()
+  if (text === '') return ''
+  const chars = Array.from(text)
+  if (chars.length > MAX_AUTO_TITLE_CHARS) {
+    const windowChars = chars.slice(0, MAX_AUTO_TITLE_CHARS)
+    const minimum = Math.floor(MAX_AUTO_TITLE_CHARS * 0.45)
+    let cut = windowChars.length
+    for (let index = windowChars.length - 1; index >= minimum; index -= 1) {
+      if (/[，,。；;：:、\s]/.test(windowChars[index])) {
+        cut = index
+        break
+      }
+    }
+    text = windowChars.slice(0, cut).join('').trim().replace(/[，,。；;：:、\-\s]+$/g, '')
+  }
+  return text.trim()
+}
+
+/**
+ * Turn the first assistant reply into a handful of short, human-readable
+ * title candidates. Markdown headings and bold labels win; otherwise the
+ * first meaningful sentence after acknowledgements/lead-ins is used.
+ */
+function deriveTitleCandidates(assistantText) {
+  const raw = String(assistantText ?? '').replace(/\r\n?/g, '\n')
+  const withoutFences = raw.replace(/```[\s\S]*?```/g, '\n')
+  const rawLines = withoutFences.split('\n')
+  const candidates = []
+  const seen = new Set()
+  const add = (value) => {
+    const title = shortenAutoTitle(value)
+    if (title === '' || isGenericTitle(title)) return
+    const key = title.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    candidates.push(title)
+  }
+
+  for (const rawLine of rawLines.slice(0, 20)) {
+    const match = /^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/.exec(rawLine)
+    if (match === null) continue
+    const heading = stripAcknowledgement(stripMarkdownDecorations(match[1]))
+    if (!isGenericLeadIn(heading)) add(heading)
+  }
+
+  let meaningful = 0
+  for (const rawLine of rawLines) {
+    const cleaned = stripMarkdownDecorations(rawLine)
+    if (cleaned === '') continue
+    if (/^\|?[\s:|-]+\|?$/.test(cleaned)) continue
+    let text = stripAcknowledgement(cleaned)
+    if (text === '') continue
+    if (isGenericLeadIn(text)) {
+      const colon = /[:：]\s*(.+)$/.exec(text)
+      if (colon === null) continue
+      text = stripAcknowledgement(colon[1])
+      if (text === '' || isGenericTitle(text) || isGenericLeadIn(text)) continue
+    }
+    const colonMatch = /^(.{1,24})[:：]\s*(.+)$/.exec(text)
+    if (colonMatch !== null && isGenericLeadIn(`${colonMatch[1]}:`)) text = colonMatch[2]
+    if (isMetaLeadIn(text)) continue
+    const sentence = firstSentence(text)
+    if (sentence.trim() === '') continue
+    add(sentence)
+    meaningful += 1
+    if (meaningful >= 8) break
+  }
+
+  return candidates
 }
 
 // ---------------------------------------------------------------------------
@@ -634,12 +786,90 @@ export function apply(ctx, rawConfig) {
     return { sessions, hasMore, total }
   }
 
+  function isDuplicateTitleError(error) {
+    return error?.code === 'invalid_title'
+      && /already in use|already exists|duplicate/i.test(messageOf(error))
+  }
+
   async function createChatSession(params = {}) {
-    const title = typeof params.title === 'string' ? params.title.trim().slice(0, 120) : ''
-    const response = await client.createSession(title === '' ? {} : { title })
-    const session = normalizeChatSession(extractSessionPayload(response))
-    if (session === null) throw new HermesError('Hermes 未返回会话 id', { code: 'create_failed' })
-    return session
+    const title = typeof params.title === 'string'
+      ? params.title.trim().slice(0, MAX_SESSION_TITLE_LENGTH)
+      : ''
+
+    async function create(value) {
+      const response = await client.createSession(value === '' ? {} : { title: value })
+      const session = normalizeChatSession(extractSessionPayload(response))
+      if (session === null) throw new HermesError('Hermes 未返回会话 id', { code: 'create_failed' })
+      return session
+    }
+
+    if (title === '') return create('')
+    try {
+      return await create(title)
+    } catch (error) {
+      // An untitled session is always better than refusing to start a new chat,
+      // but only a title rejection may fall through to the retry path.
+      if (error?.code !== 'invalid_title') throw error
+      if (!isDuplicateTitleError(error)) return create('')
+    }
+
+    // Hermes enforces unique titles. Mirror its " #N" naming so repeated first
+    // messages ("hi", "继续", …) still open a fresh session.
+    for (let number = 2; number <= MAX_TITLE_SUFFIX; number += 1) {
+      const suffix = ` #${number}`
+      const candidate = `${title.slice(0, MAX_SESSION_TITLE_LENGTH - suffix.length).trimEnd()}${suffix}`
+      try {
+        return await create(candidate)
+      } catch (error) {
+        if (error?.code !== 'invalid_title') throw error
+        if (!isDuplicateTitleError(error)) return create('')
+      }
+    }
+    return create('')
+  }
+
+  async function autoTitleChatSession(params = {}) {
+    const sessionId = requireSessionId(params.sessionId)
+    let assistantText = typeof params.assistantText === 'string' ? params.assistantText : ''
+    if (assistantText.trim() === '') {
+      const page = await getChatMessages({ sessionId, limit: 50, order: 'oldest' })
+      const firstReply = page.messages.find((message) => message.role === 'assistant')
+      assistantText = firstReply?.content ?? ''
+    }
+    const candidates = deriveTitleCandidates(assistantText)
+    if (candidates.length === 0) return null
+
+    const patchTitle = async (title) => {
+      const response = await client.patchSession(sessionId, { title })
+      return normalizeChatSession(extractSessionPayload(response)) ?? { id: sessionId, title }
+    }
+
+    let sawConflict = false
+    for (const candidate of candidates) {
+      try {
+        return await patchTitle(candidate)
+      } catch (error) {
+        if (error?.code !== 'invalid_title') throw error
+        if (isDuplicateTitleError(error)) sawConflict = true
+        // A candidate Hermes rejects for any other title reason: try the next one.
+      }
+    }
+    if (!sawConflict) return null
+
+    // Every extracted candidate already exists: only then fall back to Hermes'
+    // " #N" lineage naming. Normal quick-prompt usage never reaches this branch.
+    const base = candidates[0]
+    for (let number = 2; number <= MAX_TITLE_SUFFIX; number += 1) {
+      const suffix = ` #${number}`
+      const candidate = `${base.slice(0, MAX_SESSION_TITLE_LENGTH - suffix.length).trimEnd()}${suffix}`
+      try {
+        return await patchTitle(candidate)
+      } catch (error) {
+        if (error?.code !== 'invalid_title') throw error
+        if (!isDuplicateTitleError(error)) return null
+      }
+    }
+    return null
   }
 
   async function getChatSession(params = {}) {
@@ -957,6 +1187,7 @@ export function apply(ctx, rawConfig) {
     getModels: async () => client.models(),
     listChatSessions: async (params) => listChatSessions(params ?? {}),
     createChatSession: async (params) => createChatSession(params ?? {}),
+    autoTitleChatSession: async (params) => autoTitleChatSession(params ?? {}),
     getChatSession: async (params) => getChatSession(params ?? {}),
     getChatMessages: async (params) => getChatMessages(params ?? {}),
     renameChatSession: async (params) => renameChatSession(params ?? {}),

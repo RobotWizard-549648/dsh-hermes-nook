@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1 — 2026-12-15
+
+- Fix: creating a new chat no longer fails when the first message matches the title
+  of an existing Hermes session.
+- Session titles are now taken from the first assistant reply after the first turn
+  (Markdown heading, bold label, or the first meaningful sentence) instead of using
+  the user's first message verbatim. Repeated quick prompts therefore get distinct
+  topical titles. Hermes still supplies its own provisional/LLM title as a fallback,
+  and ` #2`, ` #3` suffixes are only used when every extracted candidate already exists.
+
 ## 0.3.0
 
 First public release of **Hermes Nook** (`dsh-hermes-nook`).

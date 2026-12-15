@@ -84,7 +84,7 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-hermes-nook
 ## 使用
 
 1. 点左侧栏「Hermes」。
-2. 输入消息：第一条创建 Hermes 会话（标题取消息前几十字），后续用同一 `session_id` 续接。
+2. 输入消息：第一条创建 Hermes 会话，首轮回复完成后会根据回复内容提炼标题（优先用回复中的小标题、加粗主题或第一句有效内容；快捷问题重复发送也能得到各自的主题标题）。Hermes 自己生成的临时标题作为兜底，只有内容确实重复时才会追加 ` #2`、` #3`…，不会阻塞新会话。后续消息用同一 `session_id` 续接。
 3. 「历史」列出 Hermes 里所有 `api_server` 会话（包括其它 API 客户端创建的），每行显示 `session_id`、消息数，可复制/改名/删除；顶栏也有 `session_id` chip。
 4. 「📎 添加文件」把文件（单个 ≤20MB）复制到 Hermes 附件目录，并把路径交给 Hermes。附件元数据不在 Hermes 消息里，所以 chip 只在本次发送时显示。
 5. 「停止」或 Esc 取消；Enter 发送，Shift+Enter 换行。

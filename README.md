@@ -95,7 +95,7 @@ If auto-detection picks the wrong home or you run Hermes from `/root` or a custo
 ## Usage
 
 1. Click **Hermes** in the left sidebar.
-2. Type a message. The first message creates a Hermes session with a title derived from your text; later messages continue through its `session_id`.
+2. Type a message. The first message creates a Hermes session; once the first reply arrives, the title is refined from that reply (its Markdown heading, bold label, or first meaningful sentence), so repeated quick prompts get distinct topical titles. Hermes' own provisional/LLM title remains the fallback, and a ` #2`, ` #3`, … suffix is only added when the content itself is identical; later messages continue through the same `session_id`.
 3. **History** lists all `api_server` sessions from Hermes (including ones created by other API clients). Each row exposes its `session_id`, message count, rename/delete actions and a copy button; the top bar also has a copy-session-id chip.
 4. **📎 Attach file** copies files up to 20 MB each into the Hermes attachments directory and tells Hermes their paths. Attachments aren’t stored in Hermes message metadata, so chips are shown for the current send only.
 5. Stop with the **Stop** button or `Esc`; `Enter` sends, `Shift+Enter` inserts a newline.

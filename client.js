@@ -946,6 +946,7 @@ window.__ModuleLoader__.load({
       const fileInputRef = React.useRef(null)
       const stickRef = React.useRef(true)
       const activeSessionRef = React.useRef(null)
+      const manualTitlesRef = React.useRef(new Set())
       activeSessionRef.current = activeSession
 
       const liveRun = getLiveRun(activeSession?.id)
@@ -1102,6 +1103,7 @@ window.__ModuleLoader__.load({
         const text = draft.trim()
         if (text === '' || uploading) return
         let session = activeSessionRef.current
+        let createdSession = false
         if (session !== null && getLiveRun(session.id)?.pending === true) return
         const pendingAttachments = attachments.slice()
         setAttachments([])
@@ -1111,7 +1113,10 @@ window.__ModuleLoader__.load({
 
         try {
           if (session === null) {
-            session = await api('createChatSession', { title: text.slice(0, 60) })
+            // Create untitled: Hermes titles it itself provisionally, and the
+            // first reply is used to pick a topical title once the run settles.
+            session = await api('createChatSession', {})
+            createdSession = true
             setActiveSession(session)
             activeSessionRef.current = session
             writeLastSession(session.id)
@@ -1255,7 +1260,6 @@ window.__ModuleLoader__.load({
           }
         } finally {
           finishLiveRun(run)
-          void refreshSessions({ reset: true })
           if (run.completedSuccess === true) {
             try {
               const page = await api('getChatMessages', { sessionId: session.id, limit: 200, order: 'latest' }, 60000)
@@ -1272,6 +1276,10 @@ window.__ModuleLoader__.load({
               removeLiveRun(run)
             } catch { /* keep the completed run visible */ }
           }
+          if (createdSession && run.completedSuccess === true && !manualTitlesRef.current.has(session.id)) {
+            await refineSessionTitle(session.id)
+          }
+          await refreshSessions({ reset: true })
         }
       }
 
@@ -1298,11 +1306,22 @@ window.__ModuleLoader__.load({
         if (title === '' || title === session.title) return
         try {
           const updated = await api('renameChatSession', { sessionId: session.id, title })
+          manualTitlesRef.current.add(session.id)
           setSessions((current) => current.map((item) => (item.id === session.id ? { ...item, ...updated } : item)))
           setActiveSession((current) => (current !== null && current.id === session.id ? { ...current, ...updated } : current))
         } catch (failure) {
           setError(t('panel.error').replace('{message}', String(failure.message ?? failure)))
         }
+      }
+
+      async function refineSessionTitle(sessionId) {
+        try {
+          const updated = await api('autoTitleChatSession', { sessionId })
+          if (updated === null || typeof updated?.title !== 'string' || updated.title.trim() === '') return
+          if (manualTitlesRef.current.has(sessionId)) return
+          setSessions((current) => current.map((item) => (item.id === sessionId ? { ...item, ...updated } : item)))
+          setActiveSession((current) => (current !== null && current.id === sessionId ? { ...current, ...updated } : current))
+        } catch { /* keep Hermes' own title */ }
       }
 
       async function deleteSession(session) {

@@ -1,6 +1,6 @@
 {
   "name": "dsh-hermes-nook",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Hermes Nook: a standalone Hermes Agent chat panel for DeepSeek Harness with direct Runs/SSE chat, persistent Hermes sessions and file attachments. Works with WSL2, native Hermes, or a remote gateway.",
   "license": "MIT",
   "author": "RobotWizard-549648",
@@ -28,7 +28,7 @@
     "access": "public"
   },
   "scripts": {
-    "test": "node --check index.js && node --check client.js"
+    "test": "node --check index.js && node --check client.js && node --test"
   },
   "exports": {
     ".": "./index.js",
